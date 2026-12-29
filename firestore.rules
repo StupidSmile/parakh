@@ -1,0 +1,230 @@
+rules_version = '2';
+// Who may read and write what. Tested by tests/rules.test.mjs.
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signed() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isAdmin() { return signed() && exists(/databases/$(db)/documents/admins/$(me())); }
+    function isExpert() { return signed() && exists(/databases/$(db)/documents/experts/$(me())); }
+    function text(v, max) { return v is string && v.size() <= max; }
+    function need(v, max) { return text(v, max) && v.size() > 0; }
+    function count(v) { return v is int && v >= 0 && v <= 9999999; }
+    function link(v) { return v == '' || (text(v, 300) && v.matches('https://.+')); }
+
+    // Set by hand in the Firebase console only.
+    match /admins/{uid} {
+      allow get: if signed() && me() == uid;
+    }
+
+    // The public card of a person. Never holds an email or a phone number.
+    match /users/{uid} {
+      function ok(d) {
+        return d.keys().hasOnly(['role','name','headline','city','skills','needs','hours','remote','sectors','about','link','listed','at'])
+          && d.keys().hasAll(['role','name','headline','city','skills','needs','hours','remote','sectors','about','link','listed','at'])
+          && d.role in ['founder','individual','expert']
+          && need(d.name, 60) && need(d.headline, 120) && need(d.city, 50)
+          && d.skills is list && d.skills.size() <= 6 && d.sectors is list && d.sectors.size() <= 8
+          && text(d.needs, 40) && text(d.hours, 40) && d.remote is bool && d.listed is bool
+          && text(d.about, 1500) && link(d.link) && d.at == request.time;
+      }
+      allow get: if signed();
+      allow list: if signed() && resource.data.listed == true;
+      allow create, update: if signed() && me() == uid && ok(request.resource.data);
+      allow delete: if signed() && me() == uid;
+    }
+
+    // What an expert says about themselves. Others see it only after an admin
+    // has checked exactly this version (v).
+    match /credentials/{uid} {
+      function ok(d) {
+        return d.keys().hasOnly(['field','years','degrees','links','testimonials','v','at'])
+          && need(d.field, 60) && d.years is int && d.years >= 0 && d.years <= 60
+          && d.degrees is list && d.degrees.size() <= 3
+          && d.links is list && d.links.size() <= 3
+          && d.testimonials is list && d.testimonials.size() <= 3
+          && d.v is int && d.at == request.time;
+      }
+      function checked() {
+        return exists(/databases/$(db)/documents/experts/$(uid))
+          && get(/databases/$(db)/documents/experts/$(uid)).data.v == resource.data.v;
+      }
+      allow get: if signed() && (me() == uid || isAdmin() || checked());
+      allow list: if isAdmin();
+      allow create: if signed() && me() == uid && request.resource.data.v == 1 && ok(request.resource.data);
+      allow update: if signed() && me() == uid && request.resource.data.v == resource.data.v + 1 && ok(request.resource.data);
+      allow delete: if signed() && me() == uid && !existsAfter(/databases/$(db)/documents/experts/$(uid));
+
+      // Photos of degrees and certificates: only the expert and admins.
+      match /proofs/{id} {
+        allow read: if signed() && (me() == uid || isAdmin());
+        allow create, update: if signed() && me() == uid && id in ['p1','p2','p3']
+          && request.resource.data.keys().hasOnly(['title','image','at'])
+          && need(request.resource.data.title, 100)
+          && need(request.resource.data.image, 900000)
+          && request.resource.data.image.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+')
+          && request.resource.data.at == request.time;
+        allow delete: if signed() && me() == uid;
+      }
+    }
+
+    // An admin's yes. Having this document is what lets someone review ideas.
+    match /experts/{uid} {
+      allow read: if signed();
+      allow create, update: if isAdmin() && me() != uid
+        && request.resource.data.keys().hasOnly(['v','checked','name','field','years','at'])
+        && request.resource.data.v == get(/databases/$(db)/documents/credentials/$(uid)).data.v
+        && request.resource.data.checked is list
+        && request.resource.data.at == request.time;
+      allow delete: if isAdmin() || (signed() && me() == uid);
+    }
+    match /refusals/{uid} {
+      allow read: if signed() && (me() == uid || isAdmin());
+      allow create, update: if isAdmin() && need(request.resource.data.note, 500);
+      allow delete: if isAdmin() || (signed() && me() == uid);
+    }
+
+    // The full idea. Private to the founder and, while it waits, to experts.
+    match /ideas/{id} {
+      function body() { return ['name','line','type','sector','city','problem','customer','model','built','talked','signups','paying']; }
+      function ok(d) {
+        return d.keys().hasOnly(body().concat(['owner','v','status','created','sent']))
+          && need(d.name, 60) && need(d.line, 180) && need(d.type, 40) && need(d.sector, 40) && need(d.city, 50)
+          && need(d.problem, 1500) && need(d.customer, 1500) && need(d.model, 1500) && text(d.built, 1500)
+          && count(d.talked) && count(d.signups) && count(d.paying);
+      }
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      function listed() { return existsAfter(/databases/$(db)/documents/listings/$(id)); }
+      function reviewer() {
+        return exists(/databases/$(db)/documents/reviews/$(id))
+          && get(/databases/$(db)/documents/reviews/$(id)).data.expert == me();
+      }
+      allow get: if signed() && (resource.data.owner == me() || (isExpert() && (resource.data.status == 'waiting' || reviewer())));
+      allow list: if signed() && (resource.data.owner == me() || (resource.data.status == 'waiting' && isExpert()));
+      allow create: if signed() && request.resource.data.owner == me() && request.resource.data.v == 1
+        && request.resource.data.status == 'draft' && request.resource.data.created == request.time && ok(request.resource.data);
+      allow update: if signed() && (
+        // the founder sends it, or takes it back
+        (resource.data.owner == me() && changed().hasOnly(['status','sent'])
+          && resource.data.status != 'reviewed' && request.resource.data.status in ['draft','waiting']
+          && (request.resource.data.status != 'waiting' || request.resource.data.sent == request.time))
+        // the founder rewrites it: the old score and the public listing go
+        || (resource.data.owner == me() && changed().hasOnly(body().concat(['v','status']))
+          && request.resource.data.v == resource.data.v + 1 && request.resource.data.status == 'draft'
+          && ok(request.resource.data) && !listed())
+        // an expert finishes a review
+        || (isExpert() && resource.data.owner != me() && changed().hasOnly(['status'])
+          && resource.data.status == 'waiting' && request.resource.data.status == 'reviewed'
+          && getAfter(/databases/$(db)/documents/reviews/$(id)).data.v == resource.data.v
+          && getAfter(/databases/$(db)/documents/reviews/$(id)).data.expert == me()));
+      allow delete: if signed() && resource.data.owner == me() && !listed();
+    }
+
+    match /reviews/{id} {
+      function idea() { return get(/databases/$(db)/documents/ideas/$(id)).data; }
+      function mark(v) { return v is int && v >= 1 && v <= 5; }
+      function ok(d) {
+        return d.keys().hasOnly(['owner','expert','expertName','ideaName','v','scores','score','good','fix','next','at'])
+          && d.scores.keys().hasOnly(['problem','customer','evidence','build','money'])
+          && mark(d.scores.problem) && mark(d.scores.customer) && mark(d.scores.evidence) && mark(d.scores.build) && mark(d.scores.money)
+          && d.score == 4 * (d.scores.problem + d.scores.customer + d.scores.evidence + d.scores.build + d.scores.money)
+          && need(d.good, 1500) && need(d.fix, 1500) && need(d.next, 1500) && d.at == request.time;
+      }
+      allow read: if signed() && (resource.data.owner == me() || resource.data.expert == me());
+      allow create, update: if isExpert() && ok(request.resource.data)
+        && request.resource.data.expert == me() && idea().owner != me()
+        && request.resource.data.owner == idea().owner && request.resource.data.ideaName == idea().name
+        && request.resource.data.expertName == get(/databases/$(db)/documents/users/$(me())).data.name
+        && idea().status == 'waiting' && request.resource.data.v == idea().v
+        && getAfter(/databases/$(db)/documents/ideas/$(id)).data.status == 'reviewed';
+      allow delete: if signed() && resource.data.owner == me() && !existsAfter(/databases/$(db)/documents/ideas/$(id));
+    }
+
+    // The public part of an idea that an expert scored 60 or more.
+    match /listings/{id} {
+      function idea() { return get(/databases/$(db)/documents/ideas/$(id)).data; }
+      function review() { return get(/databases/$(db)/documents/reviews/$(id)).data; }
+      allow read: if signed();
+      allow create, update: if signed() && idea().owner == me() && idea().status == 'reviewed'
+        && review().v == idea().v && review().score >= 60
+        && request.resource.data.keys().hasOnly(['owner','name','line','type','sector','city','score','needs','at'])
+        && request.resource.data.owner == me() && request.resource.data.score == review().score
+        && request.resource.data.name == idea().name && request.resource.data.line == idea().line
+        && request.resource.data.type == idea().type && request.resource.data.sector == idea().sector
+        && request.resource.data.city == idea().city && text(request.resource.data.needs, 40)
+        && request.resource.data.at == request.time;
+      allow delete: if isAdmin() || (signed() && resource.data.owner == me());
+    }
+
+    // A founder's words about an expert who really reviewed their idea.
+    match /thanks/{id} {
+      allow read: if signed();
+      allow create, update: if signed()
+        && request.resource.data.keys().hasOnly(['expert','from','fromName','text','at'])
+        && request.resource.data.from == me()
+        && get(/databases/$(db)/documents/reviews/$(id)).data.owner == me()
+        && request.resource.data.expert == get(/databases/$(db)/documents/reviews/$(id)).data.expert
+        && request.resource.data.fromName == get(/databases/$(db)/documents/users/$(me())).data.name
+        && need(request.resource.data.text, 500) && request.resource.data.at == request.time;
+      allow delete: if isAdmin() || (signed() && resource.data.from == me());
+    }
+
+    // One founder, one person, one idea.
+    match /matches/{id} {
+      function member() { return signed() && me() in resource.data.members; }
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      function to(s) { return request.resource.data.status == s; }
+      function was(s) { return resource.data.status == s; }
+      function keeps(uid) {
+        return existsAfter(/databases/$(db)/documents/matches/$(id)/ratings/$(uid))
+          && getAfter(/databases/$(db)/documents/matches/$(id)/ratings/$(uid)).data.decision == 'continue';
+      }
+      allow read: if member();
+      allow create: if signed()
+        && request.resource.data.keys().hasOnly(['idea','ideaName','owner','person','members','names','by','hello','status','tasks','started','at'])
+        && id == request.resource.data.idea + '_' + request.resource.data.person
+        && request.resource.data.by == me() && me() in request.resource.data.members
+        && request.resource.data.members == [request.resource.data.owner, request.resource.data.person]
+        && request.resource.data.owner != request.resource.data.person
+        && get(/databases/$(db)/documents/listings/$(request.resource.data.idea)).data.owner == request.resource.data.owner
+        && get(/databases/$(db)/documents/listings/$(request.resource.data.idea)).data.name == request.resource.data.ideaName
+        && request.resource.data.names == [get(/databases/$(db)/documents/users/$(request.resource.data.owner)).data.name,
+                                           get(/databases/$(db)/documents/users/$(request.resource.data.person)).data.name]
+        && (me() == request.resource.data.person || get(/databases/$(db)/documents/users/$(request.resource.data.person)).data.listed == true)
+        && need(request.resource.data.hello, 500) && to('asked')
+        && request.resource.data.tasks == [false,false,false,false,false,false]
+        && request.resource.data.started == null && request.resource.data.at == request.time;
+      allow update: if member() && (
+        (was('asked') && (to('matched') || to('declined')) && me() != resource.data.by && changed().hasOnly(['status']))
+        || (was('matched') && to('trial') && changed().hasOnly(['status','started']) && request.resource.data.started == request.time)
+        || (was('trial') && changed().hasOnly(['tasks']) && request.resource.data.tasks is list && request.resource.data.tasks.size() == 6)
+        || (resource.data.status in ['matched','trial','joined'] && to('ended') && changed().hasOnly(['status']))
+        || (was('trial') && to('joined') && changed().hasOnly(['status']) && keeps(resource.data.owner) && keeps(resource.data.person)));
+      allow delete: if signed() && resource.data.by == me() && was('asked');
+
+      function parent() { return get(/databases/$(db)/documents/matches/$(id)).data; }
+      match /messages/{mid} {
+        allow read: if signed() && me() in parent().members;
+        allow create: if signed() && me() in parent().members && parent().status in ['matched','trial','joined']
+          && request.resource.data.keys().hasOnly(['from','text','at'])
+          && request.resource.data.from == me() && need(request.resource.data.text, 2000) && request.resource.data.at == request.time;
+      }
+      // Each side decides alone: you see the other's rating only after giving yours.
+      match /ratings/{uid} {
+        function mark(v) { return v is int && v >= 1 && v <= 5; }
+        allow get: if signed() && me() in parent().members
+          && (me() == uid || exists(/databases/$(db)/documents/matches/$(id)/ratings/$(me())));
+        allow create: if signed() && me() == uid && me() in parent().members && parent().status == 'trial'
+          && request.resource.data.keys().hasOnly(['time','decide','clash','again','decision','at'])
+          && mark(request.resource.data.time) && mark(request.resource.data.decide) && mark(request.resource.data.clash) && mark(request.resource.data.again)
+          && request.resource.data.decision in ['continue','part'] && request.resource.data.at == request.time;
+      }
+    }
+
+    match /reports/{id} {
+      allow create: if signed() && request.resource.data.keys().hasOnly(['by','about','name','text','at'])
+        && request.resource.data.by == me() && need(request.resource.data.about, 128) && text(request.resource.data.name, 60)
+        && need(request.resource.data.text, 1000) && request.resource.data.at == request.time;
+      allow read, delete: if isAdmin();
+    }
+  }
+}
